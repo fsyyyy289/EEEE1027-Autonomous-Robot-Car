@@ -1,0 +1,230 @@
+// Week 3 Task 3: obstacle avoidance.
+// Disconnect the encoders from A2/A5 before connecting the HC-SR04.
+// L298N IN2 tied to GND; ENA/ENB jumpers fitted.
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+const byte TRIG_PIN = A2;
+const byte ECHO_PIN = A5;
+const byte KEYPAD_PIN = A0;
+const byte LEFT_IN1 = A1;  // IN2 is wired to GND.
+const byte RIGHT_IN3 = A3; // Right wheels reverse for the clockwise pivot.
+const byte RIGHT_IN4 = A4; // ENA and ENB jumpers stay fitted.
+
+const int SLOW_CM = 35;
+const int STOP_CM = 25;
+const int RESUME_CM = 35;
+const byte CLEAR_READINGS = 3;
+const byte MAX_RIGHT_TURNS = 2;
+const uint16_t BRAKE_MS = 1000;
+const uint16_t TURN_90_MS = 830; // Starting estimate. Increase if the car turns too little.
+const uint16_t SETTLE_MS = 150;  // Take clearance readings after the wheels stop.
+const byte DRIVE_PERCENT = 60; // Straight-ahead setting from V4.
+const byte APPROACH_PERCENT = 40;
+const byte TURN_PERCENT = 100;
+const uint16_t PWM_PERIOD_US = 2000;
+const uint16_t DRIVE_ON_US = (uint32_t)PWM_PERIOD_US * DRIVE_PERCENT / 100;
+const uint16_t APPROACH_ON_US = (uint32_t)PWM_PERIOD_US * APPROACH_PERCENT / 100;
+const uint16_t TURN_ON_US = (uint32_t)PWM_PERIOD_US * TURN_PERCENT / 100;
+const uint16_t PING_INTERVAL_MS = 70;
+const int NO_PULSE = -1;
+const int OUT_OF_RANGE = 401; // Completed echo longer than the 4 m measuring range.
+
+enum class Motion : byte { Idle, CheckPath, Forward, Brake, TurnRight, Settle };
+void enterMotion(Motion next);
+
+Motion motion = Motion::Idle;
+uint32_t motionSinceMs = 0;
+byte turnsTried = 0;
+byte clearReadings = 0;
+byte blockedReadings = 0;
+int frontCm = NO_PULSE;
+
+void brakeWheels() {
+  digitalWrite(LEFT_IN1, LOW);
+  digitalWrite(RIGHT_IN3, LOW);
+  digitalWrite(RIGHT_IN4, LOW);
+}
+
+void enterMotion(Motion next) {
+  brakeWheels(); // Both right-bridge inputs go LOW before changing direction.
+  motion = next;
+  motionSinceMs = millis();
+  clearReadings = 0;
+  blockedReadings = 0;
+}
+
+void serviceMotors() {
+  const bool turning = motion == Motion::TurnRight;
+  if (!turning && motion != Motion::Forward) return;
+  // This also runs during sonar waits, so a long echo cannot extend the pivot.
+  if (turning && (uint32_t)(millis() - motionSinceMs) >= TURN_90_MS) {
+    enterMotion(Motion::Settle);
+    return;
+  }
+  const bool approaching = motion == Motion::Forward &&
+                           frontCm <= SLOW_CM && frontCm > STOP_CM;
+  const uint16_t onUs = turning ? TURN_ON_US
+                         : approaching ? APPROACH_ON_US
+                                       : DRIVE_ON_US;
+  const byte level = micros() % PWM_PERIOD_US < onUs ? HIGH : LOW;
+  // Left side goes forward in both modes. Only the selected right input pulses.
+  digitalWrite(LEFT_IN1, level);
+  digitalWrite(turning ? RIGHT_IN3 : RIGHT_IN4, level);
+}
+
+bool waitForEchoLevel(byte level, uint32_t timeoutUs) {
+  const uint32_t start = micros();
+  while (digitalRead(ECHO_PIN) != level) {
+    if ((uint32_t)(micros() - start) >= timeoutUs) return false;
+    serviceMotors();
+  }
+  return true;
+}
+
+int readFrontCm() {
+  if (digitalRead(ECHO_PIN) == HIGH) return NO_PULSE; // Echo should start LOW.
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  if (!waitForEchoLevel(HIGH, 3000UL)) return NO_PULSE;
+  const uint32_t rise = micros();
+  if (!waitForEchoLevel(LOW, 45000UL)) return NO_PULSE;
+
+  // The pulse covers a round trip. At room temperature, about 58 us = 1 cm.
+  const uint32_t width = (uint32_t)(micros() - rise);
+  const uint16_t cm = (width + 29UL) / 58UL;
+  return cm > 400 ? OUT_OF_RANGE : (int)cm;
+}
+
+void actOnDistance() {
+  if (motion == Motion::Idle) return;
+  if (frontCm == NO_PULSE) {
+    enterMotion(Motion::CheckPath); // A missing or stuck echo stops all motion.
+    return;
+  }
+  if (motion == Motion::Forward) {
+    if (frontCm <= STOP_CM) enterMotion(Motion::Brake);
+    return;
+  }
+  // During the turn the sensor sweeps past the old obstacle. Accept a new
+  // heading only from readings taken after the pivot and settling pause.
+  if (motion != Motion::CheckPath && motion != Motion::Brake) return;
+  if (frontCm >= RESUME_CM) {
+    blockedReadings = 0;
+    if (++clearReadings >= CLEAR_READINGS) {
+      turnsTried = 0;
+      enterMotion(Motion::Forward);
+    }
+    return;
+  }
+  clearReadings = 0;
+  if (motion != Motion::CheckPath || turnsTried >= MAX_RIGHT_TURNS) return;
+  // At startup allow the 26-34 cm band to clear. After a pivot, a heading
+  // under 35 cm is too tight to resume; confirm it before trying the next one.
+  if (frontCm <= STOP_CM || turnsTried > 0) {
+    if (++blockedReadings >= 2) enterMotion(Motion::Brake);
+  } else {
+    blockedReadings = 0;
+  }
+}
+
+void updatePauses() {
+  const uint32_t age = (uint32_t)(millis() - motionSinceMs);
+  if (motion == Motion::Brake && age >= BRAKE_MS && clearReadings == 0) {
+    ++turnsTried;
+    enterMotion(Motion::TurnRight);
+  } else if (motion == Motion::Settle && age >= SETTLE_MS) {
+    enterMotion(Motion::CheckPath);
+  }
+}
+
+void checkSelect() {
+  static bool previousRaw = false;
+  static bool stableDown = false;
+  static uint32_t lastSampleMs = 0;
+  static uint32_t changedMs = 0;
+  const uint32_t now = millis();
+  if (now - lastSampleMs < 5) return;
+  lastSampleMs = now;
+
+  const int value = analogRead(KEYPAD_PIN);
+  const bool rawDown = value >= 555 && value < 850; // Your V4 SELECT range.
+  if (rawDown != previousRaw) {
+    previousRaw = rawDown;
+    changedMs = now;
+  }
+  if (rawDown == stableDown || now - changedMs < 30) return;
+  stableDown = rawDown;
+  if (stableDown) {
+    turnsTried = 0;
+    enterMotion(motion == Motion::Idle ? Motion::CheckPath : Motion::Idle);
+  }
+}
+
+void showStatus() {
+  brakeWheels(); // Keep the PWM output low while writing to the display.
+  lcd.setCursor(0, 0);
+  switch (motion) {
+    case Motion::Idle:      lcd.print(F("SELECT to start ")); break;
+    case Motion::Forward:   lcd.print(F("DRIVING         ")); break;
+    case Motion::Brake:     lcd.print(F("OBSTACLE - STOP ")); break;
+    case Motion::TurnRight: lcd.print(F("TURNING RIGHT   ")); break;
+    case Motion::Settle:    lcd.print(F("CHECKING PATH   ")); break;
+    case Motion::CheckPath:
+      if (frontCm == NO_PULSE) lcd.print(F("CHECK SONAR     "));
+      else if (turnsTried >= MAX_RIGHT_TURNS && frontCm < RESUME_CM)
+        lcd.print(F("PATH BLOCKED    "));
+      else lcd.print(F("CHECKING PATH   "));
+      break;
+  }
+
+  lcd.setCursor(0, 1);
+  if (frontCm == NO_PULSE) {
+    lcd.print(F("Front: no echo  "));
+  } else if (frontCm == OUT_OF_RANGE) {
+    lcd.print(F("Front: >400 cm  "));
+  } else {
+    lcd.print(F("Front: "));
+    if (frontCm < 100) lcd.print(' ');
+    if (frontCm < 10) lcd.print(' ');
+    lcd.print(frontCm);
+    lcd.print(F(" cm   "));
+  }
+}
+
+void setup() {
+  pinMode(LEFT_IN1, OUTPUT);
+  pinMode(RIGHT_IN3, OUTPUT);
+  pinMode(RIGHT_IN4, OUTPUT);
+  brakeWheels();
+
+  pinMode(TRIG_PIN, OUTPUT);
+  digitalWrite(TRIG_PIN, LOW);
+  pinMode(ECHO_PIN, INPUT_PULLUP); // A disconnected echo wire idles HIGH (fault).
+  lcd.begin(16, 2);
+  showStatus();
+}
+
+void loop() {
+  static uint32_t lastPingMs = 0;
+  static uint32_t lastDisplayMs = 0;
+  serviceMotors();
+  checkSelect();
+
+  const uint32_t now = millis();
+  if (now - lastPingMs >= PING_INTERVAL_MS) {
+    lastPingMs = now;
+    frontCm = readFrontCm();
+    actOnDistance();
+  }
+  updatePauses();
+  if (now - lastDisplayMs >= 200) {
+    lastDisplayMs = now;
+    showStatus();
+  }
+}
