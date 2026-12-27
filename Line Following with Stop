@@ -1,0 +1,369 @@
+// Week 3 Task 1: follow the line from the end of the ramp.
+// IR sensors: D2/D3. Encoders: A2/A5.
+// L298N IN2 tied to GND; ENA/ENB jumpers fitted.
+// Common GND; white = HIGH, black = LOW.
+
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// Pin configuration
+const byte LEFT_SENSOR = 2;
+const byte RIGHT_SENSOR = 3;
+const byte LEFT_ENCODER = A2;
+const byte RIGHT_ENCODER = A5;
+const byte LEFT_IN1 = A1;
+const byte RIGHT_IN3 = A3;
+const byte RIGHT_IN4 = A4;
+
+// Sensor configuration
+const byte LEFT_BLACK_LEVEL = LOW;
+const byte RIGHT_BLACK_LEVEL = LOW;
+
+// Motor speed configuration
+const byte STRAIGHT_PERCENT = 60;
+const byte CURVE_INNER_PERCENT = 0;
+const byte CURVE_OUTER_PERCENT = 80;
+const byte CORNER_OUTER_PERCENT = 80;
+const byte CROSSING_PERCENT = 0;
+
+// Timing configuration
+const uint16_t TURN_RAMP_MS = 200;
+const uint16_t WHITE_GAP_HOLD_MS = 200;
+const uint16_t CORNER_SEARCH_MS = 3000;
+const uint16_t FINISH_CONFIRM_MS = 350;
+const uint16_t SENSOR_INTERVAL_US = 2000;
+const uint32_t LCD_UPDATE_US = 100000UL;
+const uint16_t PWM_PERIOD_US = 2000;
+const uint32_t RACE_LIMIT_US = 60000000UL;
+
+// Encoder configuration
+const float CM_PER_PULSE = 67.5f / 60.5f;
+const float TARGET_CM = 360.0f;
+const uint32_t STOP_TIME_US = 3000000UL;
+
+// Line patterns
+enum LinePattern : byte {
+  BOTH_WHITE = 0,
+  LEFT_ONLY = 1,
+  RIGHT_ONLY = 2,
+  BOTH_BLACK = 3
+};
+
+byte readLine() {
+
+  byte pattern = BOTH_WHITE;
+  if (digitalRead(LEFT_SENSOR) == LEFT_BLACK_LEVEL) {
+    pattern |= LEFT_ONLY;
+  }
+  if (digitalRead(RIGHT_SENSOR) == RIGHT_BLACK_LEVEL) {
+    pattern |= RIGHT_ONLY;
+  }
+  return pattern;
+}
+
+// Steering system
+struct Steering {
+
+  byte leftDuty = STRAIGHT_PERCENT;
+  byte rightDuty = STRAIGHT_PERCENT;
+  byte lastSide = BOTH_WHITE;
+  uint32_t turnBeganMs = 0;
+  uint32_t lastLineMs = 0;
+  bool lostStop = false;
+  void applyTurn(byte side, byte inner, byte outer) {
+    if (side == LEFT_ONLY) {
+      leftDuty = inner;
+      rightDuty = outer;
+    } else {
+      leftDuty = outer;
+      rightDuty = inner;
+    }
+  }
+  void update(byte pattern, uint32_t nowMs) {
+    // Both sensors detect black
+    // Slow down while crossing a wide black mark.
+    if (pattern == BOTH_BLACK) {
+      leftDuty = CROSSING_PERCENT;
+      rightDuty = CROSSING_PERCENT;
+      lastSide = BOTH_WHITE;
+      lastLineMs = nowMs;
+      lostStop = false;
+      return;
+    }
+    // Left or right sensor detects black
+    if (pattern == LEFT_ONLY || pattern == RIGHT_ONLY) {
+      if (pattern != lastSide || lostStop) {
+        lastSide = pattern;
+        turnBeganMs = nowMs;
+      }
+      lostStop = false;
+      lastLineMs = nowMs;
+      uint32_t age = nowMs - turnBeganMs;
+      uint16_t rampAge = age < TURN_RAMP_MS
+                       ? age
+                       : TURN_RAMP_MS;
+      // Progressively slow the inner wheel.
+      byte inner = map(
+        rampAge,
+        0,
+        TURN_RAMP_MS,
+        CURVE_INNER_PERCENT,
+        0
+      );
+      // Reduce outer wheel speed slightly
+      // as the corner becomes sharper.
+      byte outer = map(
+        rampAge,
+        0,
+        TURN_RAMP_MS,
+        CURVE_OUTER_PERCENT,
+        CORNER_OUTER_PERCENT
+      );
+      applyTurn(pattern, inner, outer);
+      return;
+    }
+    // Both sensors detect white
+    if (lastSide == BOTH_WHITE) {
+      if (lostStop) {
+        leftDuty = 0;
+        rightDuty = 0;
+      } else {
+        leftDuty = STRAIGHT_PERCENT;
+        rightDuty = STRAIGHT_PERCENT;
+      }
+      return;
+    }
+    uint32_t gap = nowMs - lastLineMs;
+    // Maintain the previous steering briefly
+    // across small white gaps.
+    if (gap < WHITE_GAP_HOLD_MS) {
+      return;
+    }
+    // Search for the outgoing line after a corner.
+    // Inner wheel stops; outer wheel continues.
+    if (gap < CORNER_SEARCH_MS) {
+      applyTurn(
+        lastSide,
+        0,
+        CORNER_OUTER_PERCENT
+      );
+    } else {
+      // Stop if the line cannot be reacquired.
+      leftDuty = 0;
+      rightDuty = 0;
+      lostStop = true;
+      lastSide = BOTH_WHITE;
+    }
+  }
+};
+
+// Lcd keypad select button
+bool selectDown() {
+
+  int key = analogRead(A0);
+  return key >= 555 && key < 850;
+}
+
+void waitForSelectState(bool down) {
+
+  do {
+    while (selectDown() != down) {
+      delay(5);
+    }
+    delay(30);
+  } while (selectDown() != down);
+}
+
+// Motor control
+void stopWheels() {
+
+  digitalWrite(LEFT_IN1, LOW);
+  digitalWrite(RIGHT_IN3, LOW);
+  digitalWrite(RIGHT_IN4, LOW);
+}
+
+void driveWheels(
+  byte leftDuty,
+  byte rightDuty,
+  uint32_t elapsedUs
+) {
+
+  uint16_t phaseUs = elapsedUs % PWM_PERIOD_US;
+  uint16_t leftOnUs =
+    (uint32_t)leftDuty * PWM_PERIOD_US / 100;
+  uint16_t rightOnUs =
+    (uint32_t)rightDuty * PWM_PERIOD_US / 100;
+  digitalWrite(
+    LEFT_IN1,
+    phaseUs < leftOnUs ? HIGH : LOW
+  );
+  digitalWrite(
+    RIGHT_IN4,
+    phaseUs < rightOnUs ? HIGH : LOW
+  );
+}
+
+// Encoder reading
+bool risingEdge(byte pin, bool &wasHigh) {
+
+  bool high = digitalRead(pin) == HIGH;
+  bool rose = high && !wasHigh;
+  wasHigh = high;
+  return rose;
+}
+
+// Setup
+void setup() {
+
+  pinMode(LEFT_SENSOR, INPUT);
+  pinMode(RIGHT_SENSOR, INPUT);
+  pinMode(LEFT_ENCODER, INPUT_PULLUP);
+  pinMode(RIGHT_ENCODER, INPUT_PULLUP);
+  pinMode(LEFT_IN1, OUTPUT);
+  pinMode(RIGHT_IN3, OUTPUT);
+  pinMode(RIGHT_IN4, OUTPUT);
+  digitalWrite(RIGHT_IN3, LOW);
+  stopWheels();
+  lcd.begin(16, 2);
+  lcd.print(F("G36 TASK 1"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("SELECT to start"));
+}
+
+
+void loop() {
+  waitForSelectState(false);
+  waitForSelectState(true);
+  waitForSelectState(false);
+
+  lcd.clear();
+  lcd.print(F("RUNNING TASK 1"));
+
+  uint32_t leftCount = 0, rightCount = 0;
+  bool lastLeft = digitalRead(LEFT_ENCODER) == HIGH;
+  bool lastRight = digitalRead(RIGHT_ENCODER) == HIGH;
+
+  byte previousRaw = readLine();
+  byte confirmed = previousRaw;
+  Steering steering;
+  steering.update(confirmed, 0);
+
+  const uint32_t startUs = micros();
+  uint32_t elapsedUs = 0;
+  uint32_t lastSensorUs = 0, lastKeyUs = 0, lastLcdUs = 0;
+  uint32_t pauseStartUs = 0, bothBlackStartMs = 0;
+  bool selectWasDown = false, manualStop = false;
+  bool finishDetected = false, finishArmed = false;
+  bool bothBlackTiming = false, paused = false, stopCompleted = false;
+
+  while ((elapsedUs = micros() - startUs) < RACE_LIMIT_US) {
+    if (risingEdge(LEFT_ENCODER, lastLeft)) ++leftCount;
+    if (risingEdge(RIGHT_ENCODER, lastRight)) ++rightCount;
+
+    float distanceCm = (leftCount + rightCount) * 0.5f * CM_PER_PULSE;
+
+    // Stop once, for 3 seconds, after 360 cm.
+    if (!stopCompleted && !paused && distanceCm >= TARGET_CM) {
+      stopWheels();
+      paused = true;
+      pauseStartUs = micros();
+      lcd.clear();
+      lcd.print(F("TIMED STOP 3s"));
+    }
+
+    if (paused && micros() - pauseStartUs >= STOP_TIME_US) {
+      paused = false;
+      stopCompleted = true;
+      previousRaw = confirmed = readLine();
+      steering = Steering();
+      steering.update(confirmed, elapsedUs / 1000UL);
+      finishArmed = confirmed == BOTH_WHITE;
+      bothBlackTiming = false;
+      lastSensorUs = elapsedUs;
+      lcd.clear();
+    }
+
+    if (!paused && elapsedUs - lastSensorUs >= SENSOR_INTERVAL_US) {
+      lastSensorUs = elapsedUs;
+
+      byte raw = readLine();
+      if (raw == previousRaw) confirmed = raw;
+      previousRaw = raw;
+
+      uint32_t nowMs = elapsedUs / 1000UL;
+      steering.update(confirmed, nowMs);
+
+      // Detect the finish line only after the timed stop.
+      if (stopCompleted) {
+        if (confirmed == BOTH_WHITE) {
+          finishArmed = true;
+          bothBlackTiming = false;
+        } else if (confirmed == BOTH_BLACK && finishArmed) {
+          if (!bothBlackTiming) {
+            bothBlackTiming = true;
+            bothBlackStartMs = nowMs;
+          } else if (nowMs - bothBlackStartMs >= FINISH_CONFIRM_MS) {
+            finishDetected = true;
+          }
+        } else {
+          bothBlackTiming = false;
+        }
+      }
+    }
+
+    if (finishDetected) break;
+
+    if (paused) {
+      stopWheels();
+    } else {
+      driveWheels(steering.leftDuty, steering.rightDuty, elapsedUs);
+    }
+
+    if (elapsedUs - lastLcdUs >= LCD_UPDATE_US) {
+      lastLcdUs = elapsedUs;
+      lcd.setCursor(0, 0);
+      if (paused) {
+        lcd.print(F("TIMED STOP 3s   "));
+      } else if (stopCompleted) {
+        lcd.print(F("CONTINUING      "));
+      } else {
+        lcd.print(F("TARGET 360 cm   "));
+      }
+
+      lcd.setCursor(0, 1);
+      lcd.print(F("T:"));
+      lcd.print(elapsedUs / 1000000UL);
+      lcd.print(F("s D:"));
+      lcd.print((uint16_t)distanceCm);
+      lcd.print(F("cm     "));
+    }
+
+    if (elapsedUs - lastKeyUs >= 15000UL) {
+      lastKeyUs = elapsedUs;
+      bool down = selectDown();
+      if (down && selectWasDown) {
+        manualStop = true;
+        break;
+      }
+      selectWasDown = down;
+    }
+  }
+
+  stopWheels();
+  elapsedUs = micros() - startUs;
+  float distanceCm = (leftCount + rightCount) * 0.5f * CM_PER_PULSE;
+
+  lcd.clear();
+  if (finishDetected) lcd.print(F("FINISH DETECTED"));
+  else if (manualStop) lcd.print(F("MANUAL STOP"));
+  else lcd.print(F("TIME LIMIT"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(distanceCm, 1);
+  lcd.print(F("cm "));
+  lcd.print(elapsedUs / 1000000.0f, 1);
+  lcd.print(F("s"));
+  delay(1800);
+}
