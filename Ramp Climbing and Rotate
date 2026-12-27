@@ -1,0 +1,430 @@
+// Week 3 Task 2: ramp navigation using MPU-6050.
+// Start on level ground facing the ramp, with the MPU X-axis forward.
+// Motor enables jumpered HIGH. IR sensors straddle the black line.
+
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <Wire.h>
+#include <util/atomic.h>
+#include <math.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+const byte ENC_L = 2, ENC_R = 3;
+const byte IR_L = A2, IR_R = 13;
+const byte LF = A1, LR = 12, RF = 11, RR = A3;
+const byte MPU = 0x68;
+
+const float CM_PER_PULSE = 67.5f / 60.5f;
+const float SLOPE_DEG = 6.0f, LEVEL_DEG = 2.8f;
+const float MIN_CLIMB_CM = 5.0f;
+const unsigned long CONFIRM_CLIMB_MS = 230;
+const unsigned long SUMMIT_STOP_MS = 4000;
+const unsigned long TURN_TIMEOUT_MS = 10000;
+const unsigned long RUN_TIMEOUT_MS = 60000;
+
+const byte APPROACH_DUTY = 75, APPROACH_INNER = 65;
+const byte CLIMB_DUTY = 95, CLIMB_INNER = 85;
+const byte DOWNHILL_DUTY = 40, DOWNHILL_INNER = 25;
+
+enum Stage { READY, APPROACH, CLIMB, SUMMIT, ROTATE, SEEK_DOWN, DESCEND, FINISH, HALTED };
+Stage stage = READY;
+
+volatile unsigned long leftTicks = 0, rightTicks = 0;
+volatile byte leftDuty = 0, rightDuty = 0, leftPin = LF, rightPin = RF;
+
+unsigned long startMs, endMs, phaseStart, lastSample, lastLCD;
+unsigned long slopeSince, levelSince, inclineStartTicks;
+unsigned long launchTicks, turnStartTicks, spinTicks;
+float pitchZero, yBias, zBias, gyroY, gyroPitchSign;
+float pitch, recentTilt, uphillSign, summitAngle, yaw, lastRate;
+const char *reason = "";
+
+void leftPulse() { ++leftTicks; }
+void rightPulse() { ++rightTicks; }
+
+unsigned long ticks() {
+  unsigned long sum;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    sum = leftTicks + rightTicks;
+  }
+  return sum;
+}
+
+float cm(unsigned long sum) {
+  return sum * (0.5f * CM_PER_PULSE);
+}
+
+// Timer1 generates software PWM on the four motor inputs.
+ISR(TIMER1_COMPA_vect) {
+  static byte step = 0;
+
+  if (step == 0) {
+    digitalWrite(leftPin, leftDuty ? HIGH : LOW);
+    digitalWrite(rightPin, rightDuty ? HIGH : LOW);
+  } else {
+    if (step == leftDuty) digitalWrite(leftPin, LOW);
+    if (step == rightDuty) digitalWrite(rightPin, LOW);
+  }
+
+  if (++step == 20) step = 0;
+}
+
+void drive(int left, int right) {
+  byte lp = left < 0 ? LR : LF;
+  byte rp = right < 0 ? RR : RF;
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (lp != leftPin || !left) digitalWrite(leftPin, LOW);
+    if (rp != rightPin || !right) digitalWrite(rightPin, LOW);
+    leftPin = lp;
+    rightPin = rp;
+    leftDuty = (abs(left) + 2) / 5;
+    rightDuty = (abs(right) + 2) / 5;
+  }
+}
+
+void changeStage(byte next) {
+  stage = (Stage)next;
+  phaseStart = millis();
+  slopeSince = levelSince = 0;
+  lastLCD = phaseStart - 250;
+}
+
+void halt(const char *why) {
+  drive(0, 0);
+  reason = why;
+  endMs = millis();
+  changeStage(HALTED);
+}
+
+bool writeReg(byte reg, byte value) {
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+int16_t wordAt(const byte *p) {
+  return (int16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+bool sample(float &angle, float &rate) {
+  Wire.beginTransmission(MPU);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) || Wire.requestFrom(MPU, (byte)14) != 14)
+    return false;
+
+  byte b[14];
+  for (byte i = 0; i < 14; ++i) b[i] = Wire.read();
+
+  float ax = wordAt(b);
+  float ay = wordAt(b + 2);
+  float az = wordAt(b + 4);
+
+  angle = atan2(ax, sqrt(ay * ay + az * az)) * RAD_TO_DEG;
+  gyroY = wordAt(b + 10) / 65.5f;
+  if (stage == READY) gyroPitchSign = az >= 0 ? -1.0f : 1.0f;
+  rate = wordAt(b + 12) / 65.5f;
+
+  return true;
+}
+
+// Calibrate on level ground with the motors stopped.
+bool calibrate() {
+  if (!writeReg(0x6B, 1)) return false;
+  delay(100);
+
+  if (!writeReg(0x1A, 3) || !writeReg(0x1B, 8) || !writeReg(0x1C, 0))
+    return false;
+
+  float aSum = 0, rSum = 0, ySum = 0;
+
+  for (int i = 0; i < 160; ++i) {
+    float a, r;
+    if (!sample(a, r)) return false;
+    aSum += a;
+    rSum += r;
+    ySum += gyroY;
+    delay(8);
+  }
+
+  pitchZero = aSum / 160;
+  zBias = rSum / 160;
+  yBias = ySum / 160;
+  return true;
+}
+
+bool held(bool condition, unsigned long &since, unsigned long duration, unsigned long now) {
+  if (!condition) {
+    since = 0;
+    return false;
+  }
+
+  if (!since) since = now;
+  return now - since >= duration;
+}
+
+void followRamp(unsigned long now) {
+  static unsigned long previousRead;
+  static byte previousPattern = 0, pattern = 0;
+
+  if (now - previousRead >= 2) {
+    previousRead = now;
+    byte raw = (digitalRead(IR_L) == LOW ? 1 : 0) |
+               (digitalRead(IR_R) == LOW ? 2 : 0);
+    if (raw == previousPattern) pattern = raw;
+    previousPattern = raw;
+  }
+
+  int outside, inside;
+
+  if (stage == CLIMB || (stage == APPROACH && fabs(pitch) >= 2.5f)) {
+    outside = CLIMB_DUTY;
+    inside = CLIMB_INNER;
+  } else if (stage == SEEK_DOWN || stage == DESCEND) {
+    outside = DOWNHILL_DUTY;
+    inside = DOWNHILL_INNER;
+  } else {
+    outside = APPROACH_DUTY;
+    inside = APPROACH_INNER;
+  }
+
+  bool left = pattern & 1;
+  bool right = pattern & 2;
+  drive(left && !right ? inside : outside,
+        right && !left ? inside : outside);
+}
+
+// Ramp-only sequence: climb, stop, rotate, descend, stop.
+void navigate(unsigned long now, float rate, float dt) {
+  switch (stage) {
+    case APPROACH:
+      if (!slopeSince) inclineStartTicks = ticks();
+
+      if (held(fabs(pitch) >= SLOPE_DEG && pitch * recentTilt > 0 &&
+               fabs(recentTilt) >= 2.5f,
+               slopeSince, CONFIRM_CLIMB_MS, now) &&
+          cm(ticks() - inclineStartTicks) >= MIN_CLIMB_CM) {
+        uphillSign = pitch >= 0 ? 1 : -1;
+        summitAngle = fabs(pitch);
+        changeStage(CLIMB);
+      }
+      break;
+
+    case CLIMB:
+      summitAngle = max(summitAngle, (float)fabs(pitch));
+
+      if (held(pitch * uphillSign <= LEVEL_DEG, levelSince, 90, now)) {
+        drive(0, 0);
+        changeStage(SUMMIT);
+      }
+      break;
+
+    case SUMMIT:
+      if (now - phaseStart >= SUMMIT_STOP_MS) {
+        yaw = 0;
+        lastRate = rate;
+        turnStartTicks = ticks();
+        changeStage(ROTATE);
+        drive(85, -85);
+      }
+      break;
+
+    case ROTATE:
+      yaw += 0.5f * (rate + lastRate) * dt;
+      lastRate = rate;
+
+      if (fabs(yaw) >= 360.0f) {
+        drive(0, 0);
+        spinTicks = ticks() - turnStartTicks;
+        changeStage(SEEK_DOWN);
+      } else if (now - phaseStart >= TURN_TIMEOUT_MS) {
+        spinTicks = ticks() - turnStartTicks;
+        halt("Turn incomplete");
+      } else {
+        int duty = fabs(yaw) < 320.0f ? 85 : 70;
+        drive(duty, -duty);
+      }
+      break;
+
+    case SEEK_DOWN:
+      if (held(pitch * uphillSign <= -SLOPE_DEG, slopeSince, 100, now))
+        changeStage(DESCEND);
+      break;
+
+    case DESCEND:
+      if (held(fabs(pitch) <= LEVEL_DEG, levelSince, 180, now)) {
+        drive(0, 0);
+        endMs = now;
+        changeStage(FINISH);
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+void row(byte y, const char *s) {
+  lcd.setCursor(0, y);
+  byte i = 0;
+  while (i < 16 && *s) {
+    lcd.write(*s++);
+    ++i;
+  }
+  while (i++ < 16) lcd.write(' ');
+}
+
+void displayState(unsigned long now) {
+  char line[17];
+
+  if (stage == READY) {
+    row(0, "G36 TASK 2");
+    row(1, "SELECT to start");
+    return;
+  }
+
+  if (stage == HALTED) {
+    row(0, reason);
+    row(1, "Reset to restart");
+    return;
+  }
+
+  const char *label = "";
+  switch (stage) {
+    case APPROACH: label = "Approach"; break;
+    case CLIMB: label = "Climb"; break;
+    case SUMMIT: label = "Top 4s"; break;
+    case ROTATE: label = "Turn"; break;
+    case SEEK_DOWN: label = "Seek down"; break;
+    case DESCEND: label = "Descend"; break;
+    case FINISH: label = "Ramp done"; break;
+    default: break;
+  }
+
+  int angle = (int)round(pitch);
+  if (stage == SUMMIT || stage == FINISH) angle = (int)round(summitAngle);
+  if (stage == ROTATE) angle = (int)fabs(yaw);
+
+  lcd.setCursor(0, 0);
+  snprintf(line, sizeof(line), "%s %d", label, angle);
+  lcd.print(line);
+  lcd.write((byte)223);
+  for (byte i = strlen(line) + 1; i < 16; ++i) lcd.write(' ');
+
+  unsigned long travel = ticks() - launchTicks - spinTicks;
+  if (stage == ROTATE) travel = turnStartTicks - launchTicks;
+
+  unsigned long elapsed = ((stage == FINISH ? endMs : now) - startMs) / 1000;
+  snprintf(line, sizeof(line), "%lucm %lus", (unsigned long)round(cm(travel)), elapsed);
+  row(1, line);
+}
+
+bool selectDown() {
+  int key = analogRead(A0);
+  return key >= 555 && key < 850;
+}
+
+void setup() {
+  pinMode(LF, OUTPUT);
+  pinMode(LR, OUTPUT);
+  pinMode(RF, OUTPUT);
+  pinMode(RR, OUTPUT);
+  drive(0, 0);
+
+  pinMode(IR_L, INPUT);
+  pinMode(IR_R, INPUT);
+  pinMode(ENC_L, INPUT_PULLUP);
+  pinMode(ENC_R, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_L), leftPulse, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC_R), rightPulse, RISING);
+
+  TCCR1A = 0;
+  TCCR1B = 0;
+  TCNT1 = 0;
+  OCR1A = F_CPU / 8UL / 5000UL - 1;
+  TCCR1B = _BV(WGM12) | _BV(CS11);
+  TIMSK1 = _BV(OCIE1A);
+
+  lcd.begin(16, 2);
+  row(0, "Keep car level");
+  row(1, "Calibrating...");
+
+  Wire.begin();
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(5000, true);
+#endif
+
+  if (!calibrate()) halt("Check MPU A4/A5");
+  displayState(millis());
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (stage == READY) {
+    static unsigned long pressSince;
+    static bool armed;
+
+    if (held(selectDown(), pressSince, 35, now)) armed = true;
+
+    if (armed && !selectDown()) {
+      startMs = now;
+      launchTicks = ticks();
+      lastSample = micros();
+      changeStage(APPROACH);
+    }
+    return;
+  }
+
+  if (stage == HALTED || stage == FINISH) return;
+
+  static unsigned long stopSince;
+
+  if (held(selectDown(), stopSince, 35, now)) {
+    halt("Manual stop");
+    displayState(millis());
+    return;
+  }
+
+  if (now - startMs >= RUN_TIMEOUT_MS) {
+    halt("Time limit");
+    displayState(millis());
+    return;
+  }
+
+  unsigned long us = micros();
+  unsigned long delta = us - lastSample;
+
+  if (delta >= 10000) {
+    lastSample = us;
+    float a, r;
+
+    if (!sample(a, r)) {
+      halt("MPU read failed");
+      displayState(millis());
+      return;
+    }
+
+    // Combine gyro rotation and accelerometer angle to estimate pitch.
+    float dt = delta * 0.000001f;
+    float pitchStep = gyroPitchSign * (gyroY - yBias) * dt;
+    float keep = 0.85f / (0.85f + dt);
+
+    pitch = keep * (pitch + pitchStep) + (1.0f - keep) * (a - pitchZero);
+    recentTilt = (recentTilt + pitchStep) * (2.5f / (2.5f + dt));
+    navigate(now, r - zBias, dt);
+  }
+
+  if (stage == APPROACH || stage == CLIMB ||
+      stage == SEEK_DOWN || stage == DESCEND) {
+    followRamp(now);
+  }
+
+  if (stage == HALTED || stage == FINISH || now - lastLCD >= 250) {
+    lastLCD = now;
+    displayState(now);
+  }
+}
