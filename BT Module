@@ -1,0 +1,103 @@
+// Group 36, Week 3, Task 4. Uno + LCD keypad shield + L298N + HC-05.
+// HC-05 TXD -> A2, RXD <- A5 through a 5 V to 3.3 V divider.
+// Remove the IN2-to-GND jumper and connect IN2 to D2 for reverse.
+// Bluetooth commands: F forward, B backward, L left, R right, S stop.
+// Repeat a movement command while driving. The car stops when commands time out.
+
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <SoftwareSerial.h>
+
+const byte BT_RX = A2;
+const byte BT_TX = A5;
+const long BT_BAUD = 9600;
+SoftwareSerial bluetooth(BT_RX, BT_TX);
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+const byte LEFT_FORWARD = A1;  // L298N IN1
+const byte LEFT_REVERSE = 2;   // L298N IN2
+const byte RIGHT_REVERSE = A3; // L298N IN3
+const byte RIGHT_FORWARD = A4; // L298N IN4
+// Keep the ENA and ENB jumpers fitted.
+
+const byte DRIVE_PERCENT = 100;
+const byte TURN_PERCENT = 100;
+const uint16_t PWM_PERIOD_US = 2000;
+const uint16_t DRIVE_ON_US = PWM_PERIOD_US * DRIVE_PERCENT / 100;
+const uint16_t TURN_ON_US = PWM_PERIOD_US * TURN_PERCENT / 100;
+const uint32_t COMMAND_TIMEOUT_MS = 900;
+
+char motion = 'S';
+uint32_t lastCommandMs = 0;
+
+void brakeWheels() {
+  digitalWrite(LEFT_FORWARD, LOW);
+  digitalWrite(LEFT_REVERSE, LOW);
+  digitalWrite(RIGHT_FORWARD, LOW);
+  digitalWrite(RIGHT_REVERSE, LOW);
+}
+
+void setMotion(char next) {
+  if (next == motion) return;
+  brakeWheels();
+  motion = next;
+
+  lcd.setCursor(0, 1);
+  switch (motion) {
+    case 'F': lcd.print(F("FORWARD         ")); break;
+    case 'B': lcd.print(F("REVERSE         ")); break;
+    case 'L': lcd.print(F("TURN LEFT       ")); break;
+    case 'R': lcd.print(F("TURN RIGHT      ")); break;
+    case 'S': lcd.print(F("STOPPED         ")); break;
+  }
+}
+
+void driveWheels() {
+  if (motion == 'S') return;
+
+  const bool turning = motion == 'L' || motion == 'R';
+  const uint16_t onUs = turning ? TURN_ON_US : DRIVE_ON_US;
+  const byte level = micros() % PWM_PERIOD_US < onUs ? HIGH : LOW;
+  const bool leftForward = motion == 'F' || motion == 'R';
+  const bool rightForward = motion == 'F' || motion == 'L';
+
+  digitalWrite(leftForward ? LEFT_FORWARD : LEFT_REVERSE, level);
+  digitalWrite(rightForward ? RIGHT_FORWARD : RIGHT_REVERSE, level);
+}
+
+void setup() {
+  pinMode(LEFT_FORWARD, OUTPUT);
+  pinMode(LEFT_REVERSE, OUTPUT);
+  pinMode(RIGHT_FORWARD, OUTPUT);
+  pinMode(RIGHT_REVERSE, OUTPUT);
+  brakeWheels();
+
+  lcd.begin(16, 2);
+  lcd.print(F("G36 BLUETOOTH"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("STOPPED"));
+  bluetooth.begin(BT_BAUD);
+}
+
+void loop() {
+  if (bluetooth.available()) {
+    char command = bluetooth.read();
+    if (command >= 'a' && command <= 'z') command -= 'a' - 'A';
+
+    switch (command) {
+      case 'F':
+      case 'B':
+      case 'L':
+      case 'R':
+      case 'S':
+        lastCommandMs = millis();
+        setMotion(command);
+        break;
+    }
+  }
+
+  if (motion != 'S' && millis() - lastCommandMs >= COMMAND_TIMEOUT_MS) {
+    setMotion('S');
+  }
+  driveWheels();
+}
