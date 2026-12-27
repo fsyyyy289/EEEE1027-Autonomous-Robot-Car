@@ -1,0 +1,122 @@
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// Motor driver connections
+#define ENA 3
+#define ENB 2
+#define IN1 A1
+#define IN2 A2
+#define IN3 A3
+#define IN4 A4
+#define BUTTONS A0
+
+const unsigned long RUN_TIME = 10000UL;
+const int MOTOR_SPEED_A = 255;
+const bool REVERSE_RIGHT = true;
+
+bool selectPressed() {
+  int value = analogRead(BUTTONS);
+  return (value >= 555 && value < 850);
+}
+
+void stopMotors() {
+  digitalWrite(ENA, LOW);
+  digitalWrite(ENB, LOW);
+
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+}
+
+void moveForward() {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+
+  if (REVERSE_RIGHT) {
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, HIGH);
+  } else {
+    digitalWrite(IN3, HIGH);
+    digitalWrite(IN4, LOW);
+  }
+
+  analogWrite(ENA, MOTOR_SPEED_A);
+  digitalWrite(ENB, HIGH);
+}
+
+void showReady() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("ROBOT READY");
+
+  lcd.setCursor(0, 1);
+  lcd.print("PRESS SELECT");
+}
+
+// Run the robot for 10 seconds
+void runCar() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("ROBOT MOVING");
+
+  moveForward();
+
+  unsigned long startTime = millis();
+  int previousSeconds = -1;
+
+  while (millis() - startTime < RUN_TIME) {
+    unsigned long elapsed = millis() - startTime;
+
+    int secondsLeft =
+      (RUN_TIME - elapsed + 999UL) / 1000UL;
+
+    if (secondsLeft != previousSeconds) {
+      lcd.setCursor(0, 1);
+      lcd.print("Remaining: ");
+      lcd.print(secondsLeft);
+      lcd.print("s  ");
+
+      previousSeconds = secondsLeft;
+    }
+  }
+
+  stopMotors();
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("ROBOT STOPPED");
+
+  lcd.setCursor(0, 1);
+  lcd.print("PRESS SELECT");
+}
+
+void setup() {
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+
+  stopMotors();
+
+  lcd.begin(16, 2);
+  showReady();
+}
+
+void loop() {
+  if (selectPressed()) {
+    delay(35);
+
+    if (selectPressed()) {
+      while (selectPressed()) {
+        delay(10);
+      }
+
+      runCar();
+    }
+  }
+}
